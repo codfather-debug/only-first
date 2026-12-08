@@ -215,6 +215,63 @@
     return t(`map.${kind}`, { n: s.yards }) + (s.lane ? `, ${t(`lane.${s.lane}`)}` : "");
   }
 
+  // ---------------------------------------------------------------- Choice 1 and 2 (NBA first-basket picks)
+  function gradePicks(g) {
+    const ch = g.picks?.choices || [];
+    if (!g.first || !ch.length) return [];
+    const fid = g.first.scorer_id;
+    return ch.map((c) => (fid ? c.id === fid : c.player === g.first.scorer));
+  }
+  const breakEven = (h) => (h > 0 && h < 1 ? `+${Math.round((100 * (1 - h)) / h)}` : "–");
+
+  function picksBlock(g) {
+    const ch = g.picks?.choices || [];
+    if (g.league !== "nba" || !ch.length) return "";
+    const res = gradePicks(g);
+    const rows = ch.map((c, i) => {
+      const tm = team("nba", c.team);
+      const mark = res.length ? (res[i] ? `<span class="pk-mark hit">✓ ${esc(t("pk.hit"))}</span>` : `<span class="pk-mark miss">${esc(t("pk.miss"))}</span>`) : "";
+      return `<li${res[i] ? ' class="hit"' : ""}><span class="pk-n">${esc(t(i ? "pk.c2" : "pk.c1"))}</span>
+        <img class="pface" src="${esc(headshot("nba", c.id, 60, 44))}" alt="" loading="lazy">
+        <span class="pk-name">${esc(c.player)} <small><img src="${esc(tm.logo)}" alt="">${esc(c.team)}</small></span>
+        <span class="pk-p">${(c.p * 100).toFixed(1)}% <small>${esc(t("pk.fair", { odds: c.fair }))}</small></span>${mark}</li>`;
+    }).join("");
+    const note = g.picks.source === "backtest" ? t("pk.backtest") : g.state === "pre" ? t("pk.updating") : t("pk.locked");
+    return `<div class="picks"><div class="pk-head"><b>${esc(t("pk.title"))}</b><span>${esc(note)}</span></div><ol>${rows}</ol></div>`;
+  }
+
+  function pickRecord() {
+    const games = state.games.filter((g) => g.league === "nba" && g.final && gradePicks(g).length === 2);
+    const by = (src) => {
+      const gs = games.filter((g) => g.picks.source === src);
+      const r = gs.map(gradePicks);
+      const avg = (f) => (gs.length ? gs.reduce((a, g) => a + f(g.picks.choices), 0) / gs.length : 0);
+      return { n: gs.length, c1: r.filter((x) => x[0]).length, c2: r.filter((x) => x[1]).length,
+               either: r.filter((x) => x[0] || x[1]).length,
+               e1: avg((c) => c[0].p), e2: avg((c) => c[1].p), e12: avg((c) => c[0].p + c[1].p),
+               recent: gs.sort((a, b) => b.start.localeCompare(a.start)).slice(0, 8) };
+    };
+    const tile = (k, v, ...subs) => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div>${subs.filter(Boolean).map((x) => `<div class="s">${esc(x)}</div>`).join("")}</div>`;
+    const exp = (x) => t("pk.expected", { pct: (x * 100).toFixed(1) });
+    const block = (src, title) => {
+      const r = by(src);
+      if (!r.n) return src === "live" ? `<h4>${esc(title)}</h4><p class="empty">${esc(t("pk.none"))}</p>` : "";
+      const list = r.recent.map((g) => {
+        const res = gradePicks(g), by_ = team("nba", g.first.team);
+        return `<li><a href="#game=nba-${esc(g.id)}"><span class="d">${esc(dayStr(g.date))}</span><span>${esc(g.away)} @ ${esc(g.home)}</span>
+          <span class="by"><img src="${esc(by_.logo)}" alt="">${esc(g.first.scorer)}</span>
+          <span class="mark">${res.map((h, i) => `<span class="${h ? "hit" : "miss"}" title="${esc(g.picks.choices[i].player)}">${i + 1}${h ? "✓" : "✗"}</span>`).join(" ")}</span></a></li>`;
+      }).join("");
+      return `<h4>${esc(title)}</h4><div class="tiles">
+          ${tile(t("pk.c1"), `${pct(r.c1, r.n)}%`, t("tile.ofGames", { n: r.c1, total: r.n }), exp(r.e1), t("pk.breakeven", { odds: breakEven(r.c1 / r.n) }))}
+          ${tile(t("pk.c2"), `${pct(r.c2, r.n)}%`, t("tile.ofGames", { n: r.c2, total: r.n }), exp(r.e2), t("pk.breakeven", { odds: breakEven(r.c2 / r.n) }))}
+          ${tile(t("pk.either"), `${pct(r.either, r.n)}%`, t("tile.ofGames", { n: r.either, total: r.n }), exp(r.e12))}
+        </div><h4 class="sub">${esc(t("pk.recent"))}</h4><ul class="mu-recent pk-recent">${list}</ul>`;
+    };
+    return `<div class="panel pk-record"><h3>${esc(t("pk.record"))}</h3>${block("live", t("pk.live"))}${block("backtest", t("pk.bt"))}
+      <p class="map-note">${esc(t("pk.how"))}</p></div>`;
+  }
+
   function card(g) {
     const f = g.first;
     const key = `${g.league}:${g.id}`;
@@ -241,6 +298,7 @@
           <div class="who">${img}<h3><small>${esc(tm.name)}</small>${esc(f.scorer)}</h3></div>
         </div>
         <div class="body"><div><p class="how">${esc(howText(g.league, f.how))}</p>${assists}${season}${facts(g)}</div>${map}</div>
+        ${picksBlock(g)}
         <div class="card-actions">
           <details class="play-text"><summary>${esc(t("card.playbyplay"))}</summary><p lang="en">${esc(f.description)}</p></details>
           <button class="share" data-share="${g.league}:${esc(g.id)}" aria-label="${esc(t("card.shareLabel", { name: f.scorer }))}">
@@ -261,6 +319,7 @@
         <div class="vs">${away.logo ? `<img src="${esc(away.logo)}" alt="${esc(away.name)}">` : ""}<span>${esc(t("vs.at"))}</span>${home.logo ? `<img src="${esc(home.logo)}" alt="${esc(home.name)}">` : ""}</div>
       </div>
       <div class="body"><div><p class="waiting">${esc(msg)}</p>${facts(g)}</div></div>
+      ${picksBlock(g)}
       <div class="card-actions"><span></span><a class="share" href="#matchup=${g.league}-${esc(g.away)}-${esc(g.home)}">${esc(t("mu.open"))} →</a></div>
     </article>`;
   }
@@ -471,6 +530,7 @@
     const tipTile = lg === "nba" && tips.length ? tile(t("tile.tip"), `${pct(tipThenFirst, tips.length)}%`, t("tile.ofGames", { n: tipThenFirst, total: tips.length })) : "";
 
     return `<div class="league-block"><h2>${EMOJI[lg]} ${esc(lname(lg))}</h2>
+      ${lg === "nba" ? pickRecord() : ""}
       <div class="tiles">
         ${tile(t("tile.firstWon"), `${pct(winsAfter, finals.length)}%`, t("tile.ofFinished", { n: winsAfter, total: finals.length }))}
         ${tipTile}
@@ -632,6 +692,8 @@
     }
     const a = sideCard(lg, games, away, "away", split), h = sideCard(lg, games, home, "home", split);
     const lean = pickPanel(lg, games, A, H);
+    const sched = lg === "nba" ? list.find((g) => g.away === away && g.home === home && g.picks?.choices?.length) : null;
+    const tracked = sched ? `<div class="panel">${picksBlock(sched)}</div>` : "";
     const met = games.filter((g) => playsIn(g, away) && playsIn(g, home) && (!split || (g.away === away && g.home === home)));
     const h2h = `<div class="panel"><h3>${esc(t("mu.h2h"))}</h3>${met.length ? `<ul class="mu-recent">${met.map((g) => {
       const by = team(lg, g.first.team);
@@ -639,7 +701,7 @@
         <span class="by"><img src="${esc(by.logo)}" alt="">${esc(g.first.scorer)}</span><span class="mark">${esc(periodLabel(lg, g.first.period))} ${esc(g.first.clock)}</span></a></li>`;
     }).join("")}</ul>` : `<p class="empty">${esc(t("mu.noH2h"))}</p>`}</div>`;
     el.innerHTML = `${quick}<div class="panel"><h3>${esc(t("mu.pickTeams"))}</h3>${pickers}</div>
-      ${lean}<div class="cols mu-cols">${a.html}${h.html}</div>${h2h}`;
+      ${tracked}${lean}<div class="cols mu-cols">${a.html}${h.html}</div>${h2h}`;
   }
 
   function setMatchup(lg, away, home) {

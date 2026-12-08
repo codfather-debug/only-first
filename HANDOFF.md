@@ -30,6 +30,7 @@ code .
 ```bash
 python -m unittest                              # tests (9 should pass)
 python -m only_first today                      # today's first scores in the terminal
+python -m only_first picks                      # tonight's NBA Choice 1 and 2, and their record
 python -m only_first backfill --since 20260909  # local score data (~4 min, sends no alerts)
 cd docs && python -m http.server 8000           # open http://localhost:8000
 ```
@@ -47,6 +48,7 @@ cd docs && python -m http.server 8000           # open http://localhost:8000
 | `only_first/__main__.py` | Commands, the score store, automatic upgrade of older stored games |
 | `only_first/espn.py` | ESPN data fetching; the only file to change if you switch data providers |
 | `only_first/notify.py` | Push alerts via ntfy; optional Discord/Slack webhook |
+| `only_first/picks.py` | NBA Choice 1 and 2: the two likeliest first-basket scorers per game, locked at tip-off and graded after |
 | `docs/app.js` | Website logic |
 | `docs/i18n.js` | All interface text in English, Spanish and French |
 | `docs/maps.js`, `docs/share.js`, `docs/brand.js` | Court/rink/field drawings, share images, logo |

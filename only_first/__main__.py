@@ -5,6 +5,7 @@
   python -m only_first watch                       # run `update` forever on your own machine
   python -m only_first backfill --since YYYYMMDD   # fill in past games, no alerts
   python -m only_first teams                       # refresh docs/teams.json
+  python -m only_first picks [--date YYYYMMDD]      # NBA Choice 1 and 2 for a day, and the season record
 """
 from __future__ import annotations
 
@@ -17,8 +18,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import espn, notify, shareimg
-from .extract import EXTRACTORS, SCHEMA, tipoff_nba
+from . import espn, notify, picks, shareimg
+from .extract import EXTRACTORS, SCHEMA, opening_nba, tipoff_nba
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
@@ -145,6 +146,8 @@ def process_date(store: dict, league: str, day: str, alert: bool) -> int:
                     "playoffs": g["season_type"] == 3,
                     "home_score": g["home_score"], "away_score": g["away_score"]})
         store["games"][key] = rec
+        if league == "nba" and g["state"] == "pre":
+            refresh_picks(store, rec)
         if rec["first"] or g["state"] == "pre":
             continue  # first scores never change once found
         try:
@@ -163,6 +166,81 @@ def process_date(store: dict, league: str, day: str, alert: bool) -> int:
             else:
                 notify.console(fs, note)
     return new
+
+
+_ROSTERS: dict[str, tuple[float, set[str]]] = {}
+ROSTER_TTL = 30 * 60
+
+
+def rosters(teams: list[str]) -> dict[str, set[str]] | None:
+    """Current NBA rosters minus players listed as out; cached for 30 minutes. None if a lookup fails."""
+    out = {}
+    for t in teams:
+        hit = _ROSTERS.get(t)
+        if not hit or time.monotonic() - hit[0] > ROSTER_TTL:
+            try:
+                _ROSTERS[t] = (time.monotonic(), espn.roster("nba", t))
+            except Exception as e:
+                print(f"[warn] roster {t}: {e}", flush=True)
+                return None
+        out[t] = _ROSTERS[t][1]
+    return out
+
+
+def refresh_picks(store: dict, rec: dict) -> None:
+    """Choice 1 and 2 for a game that hasn't started. Frozen once it starts (this only runs before)."""
+    r = rosters([rec["home"], rec["away"]])
+    if r is None and rec.get("picks"):
+        return  # keep the last good picks rather than dropping injury checks
+    new = picks.make(store, rec, r, source="live")
+    if not new:
+        return
+    old = rec.get("picks") or {}
+    if old.get("source") == "live" and old.get("choices") == new["choices"]:
+        return  # unchanged; keep the original time
+    rec["picks"] = new
+
+
+OPENINGS_PER_PASS = 150
+
+
+def fill_openings(store: dict, limit: int = OPENINGS_PER_PASS) -> int:
+    """Save starters, shot attempts and first shot for finished NBA games (feeds the picks)."""
+    todo = [g for g in store["games"].values()
+            if g.get("league") == "nba" and g.get("final") and "open" not in g]
+    done = 0
+    for g in todo[:limit]:
+        try:
+            g["open"] = opening_nba(espn.summary("nba", g["id"])) or {}
+        except Exception as e:
+            print(f"[warn] opening nba:{g['id']}: {e}", flush=True)
+            continue
+        done += 1
+    if done:
+        print(f"saved starters/shots for {done} NBA games ({len(todo) - done} left)", flush=True)
+    return len(todo) - done
+
+
+def backfill_picks(store: dict) -> int:
+    """Backtest picks for finished NBA games that never got live ones (history-only, no injury info).
+    Waits until every finished game has its starters/shots saved, so backtests see the same data."""
+    if any(g.get("league") == "nba" and g.get("final") and "open" not in g for g in store["games"].values()):
+        return 0
+    n = 0
+    for g in store["games"].values():
+        old = g.get("picks") or {}
+        stale = old.get("source") in ("backtest", "none") and old.get("v", 1) < picks.VERSION
+        if g.get("league") == "nba" and g.get("final") and g.get("first") and (not old or stale):
+            p = picks.make(store, g, None, source="backtest")
+            if p:
+                p["made"] = g["start"]
+                g["picks"] = p
+                n += 1
+            else:
+                g["picks"] = {"v": picks.VERSION, "source": "none", "choices": []}  # too early in the season
+    if n:
+        print(f"backtest picks for {n} past games", flush=True)
+    return n
 
 
 def enrich(store: dict, limit: int) -> int:
@@ -222,6 +300,9 @@ def update_once(leagues: list[str]) -> dict:
             except Exception as e:
                 print(f"[warn] {lg} {day}: {e}", flush=True)
     enrich(store, ENRICH_PER_PASS)
+    if "nba" in leagues:
+        fill_openings(store)
+        backfill_picks(store)
     save_store(store)
     return store
 
@@ -261,6 +342,9 @@ def cmd_backfill(args) -> None:
         d += timedelta(days=1)
     while enrich(store, 100):
         save_store(store)
+    while fill_openings(store):
+        save_store(store)
+    backfill_picks(store)
     save_store(store)
 
 
@@ -268,6 +352,38 @@ def cmd_teams(args) -> None:
     out = {lg: espn.teams(lg) for lg in espn.LEAGUES}
     TEAMS.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n")
     print(f"wrote {TEAMS} ({sum(len(v) for v in out.values())} teams)")
+
+
+def cmd_picks(args) -> None:
+    """Print Choice 1 and 2 for a day's NBA games, then the record so far (uses the local store)."""
+    store = load_store()
+    day = args.date or et_days_back(1)[0]
+    for g in espn.scoreboard("nba", day):
+        rec = store["games"].get(f"nba:{g['id']}") or {**g, "date": day, "league": "nba"}
+        p = rec.get("picks") if g["state"] != "pre" else picks.make(store, {**rec, **g, "date": day},
+                                                                     rosters([g["home"], g["away"]]))
+        print(f"\n🏀 {g['name']}  {g['start']}")
+        for i, c in enumerate((p or {}).get("choices", []), 1):
+            print(f"   Choice {i}: {c['player']} ({c['team']})  {c['p']:.1%}  fair {c['fair']}")
+        if not p or not p.get("choices"):
+            print("   not enough games yet")
+    rec = record(store)
+    for src in ("live", "backtest"):
+        r = rec[src]
+        if r["games"]:
+            print(f"\n{src}: {r['games']} games  Choice 1 {r['c1']}/{r['games']}  Choice 2 {r['c2']}/{r['games']}  either {r['either']}/{r['games']}")
+
+
+def record(store: dict) -> dict:
+    out = {s: {"games": 0, "c1": 0, "c2": 0, "either": 0} for s in ("live", "backtest")}
+    for g in store["games"].values():
+        res = picks.grade(g) if g.get("league") == "nba" and g.get("final") else []
+        src = (g.get("picks") or {}).get("source")
+        if len(res) < 2 or src not in out:
+            continue
+        r = out[src]
+        r["games"] += 1; r["c1"] += res[0]; r["c2"] += res[1]; r["either"] += res[0] or res[1]
+    return out
 
 
 def cmd_today(args) -> None:
@@ -291,12 +407,13 @@ def main(argv=None) -> None:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     leagues = lambda s: [x.strip().lower() for x in s.split(",") if x.strip()]
-    for name in ("today", "update", "watch", "backfill", "teams"):
+    for name in ("today", "update", "watch", "backfill", "teams", "picks"):
         p = sub.add_parser(name)
         p.add_argument("--leagues", default="nba,nhl,nfl", type=leagues)
-        if name == "today":
+        if name in ("today", "picks"):
             p.add_argument("--date", help="YYYYMMDD (default: today's slate)")
-            p.add_argument("--json", action="store_true")
+            if name == "today":
+                p.add_argument("--json", action="store_true")
         if name == "update":
             p.add_argument("--for-minutes", type=float, default=0,
                            help="keep polling every 30s for this long while games are live")
