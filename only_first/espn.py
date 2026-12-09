@@ -69,6 +69,18 @@ def athlete_position(league: str, player_id: str) -> str:
     return ((data.get("athlete") or {}).get("position") or {}).get("abbreviation") or ""
 
 
+def roster(league: str, team: str) -> set[str]:
+    """Athlete ids on a team's current roster who aren't listed as out."""
+    data = _get(f"{BASE}/{LEAGUES[league]}/teams/{team.lower()}/roster")
+    ids = set()
+    for a in data.get("athletes", []) or []:
+        status = [(i.get("status") or "").lower() for i in a.get("injuries") or []]
+        if "out" in status:
+            continue
+        ids.add(str(a.get("id")))
+    return ids
+
+
 # The teams endpoint and the scoreboard occasionally disagree; use scoreboard spelling.
 TEAM_ALIASES = {"nhl": {"UTAH": "UTA"}}
 

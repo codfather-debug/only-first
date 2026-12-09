@@ -321,4 +321,44 @@ def first_nfl(summary: dict) -> Optional[FirstScore]:
     return None
 
 
+def opening_nba(summary: dict) -> Optional[dict]:
+    """Per team: starters, each player's [points, field-goal attempts], and who took the first shot.
+    Feeds the first-basket picks. {"BOS": {"starters": [...], "box": {id: [pts, fga, name]}, "first_fga": id}}"""
+    teams = _teams(summary)
+    out: dict = {}
+    for side in (summary.get("boxscore") or {}).get("players") or []:
+        abbr = (side.get("team") or {}).get("abbreviation")
+        if not abbr:
+            continue
+        starters, box = [], {}
+        for grp in side.get("statistics") or []:
+            keys = grp.get("keys") or []
+            for a in grp.get("athletes") or []:
+                pid = str((a.get("athlete") or {}).get("id", ""))
+                if not pid:
+                    continue
+                if a.get("starter"):
+                    starters.append(pid)
+                stats = dict(zip(keys, a.get("stats") or []))
+                try:
+                    fga = int(str(stats.get("fieldGoalsMade-fieldGoalsAttempted", "0-0")).split("-")[1] or 0)
+                    pts = int(stats.get("points") or 0)
+                except (ValueError, IndexError):
+                    continue
+                if fga or pts or a.get("starter"):
+                    box[pid] = [pts, fga, (a.get("athlete") or {}).get("displayName", "")]
+        out[abbr] = {"starters": starters, "box": box, "first_fga": None}
+    if not out:
+        return None
+    for p in _ordered(summary.get("plays") or []):
+        parts = p.get("participants") or []
+        if p.get("shootingPlay") and parts:
+            t = _team_abbr(p, teams)
+            if t in out and out[t]["first_fga"] is None:
+                out[t]["first_fga"] = str(parts[0]["athlete"]["id"])
+        if all(v["first_fga"] for v in out.values()):
+            break
+    return out
+
+
 EXTRACTORS = {"nba": first_nba, "nhl": first_nhl, "nfl": first_nfl}
